@@ -23,6 +23,7 @@ from . import metronome as MT
 from . import voice as VC
 
 VOICE_HOLD = 3.0        # seconds of sound kept unwritten, so a spoken command can be cut from the take
+CUT_EARLY = int(0.3 * 48000)   # cut this far before the recognizer's start of the command
 DISCARD_WAIT = 8        # seconds to say "yes" after "Tracker, discard"
 
 
@@ -1075,6 +1076,7 @@ class MainWindow(QMainWindow):
         return True
 
     def on_voice(self, word: str, heard_at: int):
+        heard_at = max(0, heard_at - CUT_EARLY)
         recording = bool(self.rec and self.rec.recording)
         paused = recording and self.rec.paused
         said = "yes" if word == VC.YES else f"Tracker, {word}"
