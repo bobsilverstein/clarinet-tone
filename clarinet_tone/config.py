@@ -85,6 +85,7 @@ class Settings:
     hearing_aids: bool = False          # last setting of the hearing-aids switch
     metronome_on: bool = True           # click in the Bluetooth headset during takes
     headset: str = ""                   # "shokz" or "sony": Bob picks; never switched automatically
+    voice_on: bool = False              # voice commands ("Tracker, stop") through the Snowball
     equipment_on: bool = False          # record mouthpiece, ligature, barrel with each take
     mouthpiece: str = ""
     ligature: str = ""

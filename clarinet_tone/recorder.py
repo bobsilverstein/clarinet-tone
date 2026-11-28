@@ -1,4 +1,5 @@
 """Recording: microphone selection, 24-bit WAV writing, level metering, pause."""
+import collections
 import json
 import queue
 import threading
@@ -124,6 +125,12 @@ class Recorder:
         self._ring = np.zeros(SAMPLE_RATE, np.float32)    # last second of sound, for live displays
         self._ring_pos = 0
         self._ring_lock = threading.Lock()
+        self.heard = 0              # mic samples heard since the program opened the mic
+        self.on_audio = None        # voice commands: called with (block, heard number of its first sample)
+        self.hold_seconds = 0.0     # with voice commands on, keep this much unwritten so a spoken command can be cut
+        self._held = collections.deque()
+        self._taken = 0             # samples accepted for this take (written or held)
+        self._cut_done = threading.Event()
 
     def recent(self, n: int) -> np.ndarray:
         """The newest n samples heard by the mic (recording or not)."""
@@ -210,8 +217,16 @@ class Recorder:
                     self._ring[self._ring_pos:] = block[:cut]
                     self._ring[:k - cut] = block[cut:]
                 self._ring_pos = end % len(self._ring)
+        start = self.heard
+        self.heard += len(block)
+        if self.on_audio is not None:
+            try:
+                self.on_audio(block, start)
+            except Exception:
+                pass
         if self._recording and not self._paused:
-            self._q.put(block)
+            self._taken += len(block)
+            self._q.put((start, block))
 
     # ------------------------------------------------------------ recording
     @property
@@ -224,7 +239,7 @@ class Recorder:
 
     @property
     def seconds(self) -> float:
-        return self.frames_written / SAMPLE_RATE
+        return self._taken / SAMPLE_RATE
 
     def start(self, path: Path, meta: dict) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -241,6 +256,9 @@ class Recorder:
             "pauses": [],
         })
         self.frames_written = 0
+        self._taken = 0
+        self._held.clear()
+        self.meta["voice_cuts"] = []
         self.meter.reset()
         self._file = sf.SoundFile(str(path), mode="w", samplerate=SAMPLE_RATE,
                                   channels=1, subtype=SUBTYPE, format="WAV")
@@ -250,17 +268,54 @@ class Recorder:
         self._writer.start()
 
     def _write_loop(self) -> None:
+        hold = lambda: int(self.hold_seconds * SAMPLE_RATE)
         while self._recording or not self._q.empty():
             try:
-                block = self._q.get(timeout=0.2)
+                item = self._q.get(timeout=0.2)
             except queue.Empty:
                 continue
-            self._file.write(block)
-            self.frames_written += len(block)
+            if item[0] == "cut":
+                self._cut(item[1])
+                self._cut_done.set()
+                continue
+            self._held.append(item)
+            newest = item[0] + len(item[1])
+            while self._held and self._held[0][0] + len(self._held[0][1]) <= newest - hold():
+                self._write(self._held.popleft()[1])
+        self._cut(None)
 
-    def pause(self) -> None:
+    def _write(self, block) -> None:
+        self._file.write(block)
+        self.frames_written += len(block)
+
+    def _cut(self, at: int | None) -> None:
+        """Write the held sound heard before mic sample `at` (all of it if None); drop the rest."""
+        dropped = 0
+        while self._held:
+            start, block = self._held.popleft()
+            if at is None or start + len(block) <= at:
+                self._write(block)
+            elif start < at:
+                self._write(block[:at - start])
+                dropped += len(block) - (at - start)
+            else:
+                dropped += len(block)
+        if dropped:
+            self._taken -= dropped
+            self.meta.setdefault("voice_cuts", []).append(
+                {"at_seconds": round(self.frames_written / SAMPLE_RATE, 2),
+                 "cut_seconds": round(dropped / SAMPLE_RATE, 2)})
+
+    def _send_cut(self, at: int | None) -> None:
+        self._cut_done.clear()
+        self._q.put(("cut", at))
+        self._cut_done.wait(timeout=3)
+
+    def pause(self, cut_at: int | None = None) -> None:
+        """Pause.  cut_at: mic sample number where a spoken command began; sound from there is dropped."""
         if self._recording and not self._paused:
             self._paused = True
+            self._send_cut(cut_at)
             self._pause_started = (self.seconds, time.time())
 
     def resume(self) -> None:
@@ -270,18 +325,22 @@ class Recorder:
                                         "length_seconds": round(time.time() - t0, 1)})
             self._paused = False
 
-    def stop(self) -> Path | None:
+    def stop(self, cut_at: int | None = None) -> Path | None:
+        """Stop and save.  cut_at: as for pause()."""
         if not self._recording:
             return None
         if self._paused:
             self.resume()
+        self._paused = True             # take no more sound while the held sound is settled
+        self._send_cut(cut_at)
+        self._paused = False
         self._recording = False
         self._writer.join(timeout=5)
         self._file.close()
         _, max_db, clipped = self.meter.read()
         self.meta.update({
             "stopped": datetime.now().isoformat(timespec="seconds"),
-            "duration_seconds": round(self.seconds, 2),
+            "duration_seconds": round(self.frames_written / SAMPLE_RATE, 2),
             "peak_dbfs": round(max_db, 1),
             "clipped": clipped,
         })

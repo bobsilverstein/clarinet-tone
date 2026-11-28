@@ -2,7 +2,7 @@ name: Build Windows app
 
 on:
   push:
-    branches: [main]
+    branches: [main, "check-*"]
   workflow_dispatch:
 
 permissions:
@@ -24,11 +24,32 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m pytest -q tests
+      - name: Get the speech model
+        shell: pwsh
+        run: |
+          $d = "$env:APPDATA\ClarinetTone"
+          New-Item -ItemType Directory -Force -Path $d | Out-Null
+          Invoke-WebRequest -Uri https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip -OutFile model.zip
+          Expand-Archive model.zip -DestinationPath $d -Force
+          Get-ChildItem $d
+      - name: Check voice commands with real speech
+        shell: pwsh
+        run: |
+          Add-Type -AssemblyName System.Speech
+          $s = New-Object System.Speech.Synthesis.SpeechSynthesizer
+          $s.GetInstalledVoices() | ForEach-Object { Write-Host $_.VoiceInfo.Name }
+          New-Item -ItemType Directory -Force -Path spoken | Out-Null
+          $phrases = @{ "tracker_record"="Tracker, record"; "tracker_pause"="Tracker, pause"; "tracker_resume"="Tracker, resume";
+                        "tracker_stop"="Tracker, stop"; "tracker_discard"="Tracker, discard"; "tracker_live"="Tracker, live";
+                        "yes"="Yes"; "noise_please_stop"="Please stop the music now"; "noise_record"="I will record it later" }
+          foreach ($k in $phrases.Keys) { $s.SetOutputToWaveFile("spoken\$k.wav"); $s.Speak($phrases[$k]) }
+          $s.SetOutputToNull()
+          python tests/voice_check.py spoken
       - name: Stamp build number
         shell: pwsh
         run: Set-Content -Path clarinet_tone/_build.py -Value "BUILD = ${{ github.run_number }}"
       - name: Build exe
-        run: pyinstaller --noconfirm --onefile --windowed --name ClarinetTone --icon assets/clarinet.ico --add-data "assets/clarinet.ico;assets" run_app.py
+        run: pyinstaller --noconfirm --onefile --windowed --name ClarinetTone --icon assets/clarinet.ico --add-data "assets/clarinet.ico;assets" --collect-binaries vosk run_app.py
       - name: Check the packaged program starts
         shell: pwsh
         run: |
@@ -36,6 +57,7 @@ jobs:
           if ($p.ExitCode -ne 0) { Get-Content "$env:APPDATA\ClarinetTone\error.log" -ErrorAction SilentlyContinue; exit 1 }
           Get-Content "$env:APPDATA\ClarinetTone\selftest.txt"
       - name: Publish release
+        if: github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
           tag_name: build-${{ github.run_number }}

@@ -28,6 +28,11 @@ def main() -> int:
         from clarinet_tone import ui  # noqa: F401
         app = QApplication([])
         sounddevice.query_devices()
+        import vosk
+        from clarinet_tone import voice
+        if voice.model_ready():          # the build puts the model here: prove the packaged DLL loads it
+            vosk.SetLogLevel(-1)
+            vosk.Model(str(voice.model_dir()))
         (_log_dir() / "selftest.txt").write_text("ok", encoding="utf-8")
         return 0
     from clarinet_tone.ui import run

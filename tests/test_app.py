@@ -540,3 +540,132 @@ def test_four_four_pattern():
     assert s[0] is MT.ACCENT and s[2] is MT.MIDDLE and s[1] is s[3] is MT.BEAT and s[4] is MT.ACCENT
     assert amp[0] > amp[2] > amp[1] == amp[3]
     assert [MT.sound_for(k, 2) is MT.ACCENT for k in range(4)] == [True, False, True, False]
+
+
+# ------------------------------------------------------------ voice commands
+from clarinet_tone import voice as VC
+
+
+class FakeListener:
+    def __init__(self, on_command):
+        self.on_command = on_command
+        self.fed = 0
+    def feed(self, block, heard_at):
+        self.fed += len(block)
+    def stop(self):
+        pass
+
+
+def test_voice_parse():
+    w = lambda *ws: {"result": [{"word": x, "conf": c, "start": 1.0} for x, c in ws]}
+    assert VC.parse(w(("tracker", 1), ("stop", 0.9))) == "stop"
+    assert VC.parse(w(("yes", 1))) == "yes"
+    assert VC.parse(w(("tracker", 1), ("stop", 0.3))) is None          # not sure enough
+    assert VC.parse(w(("stop", 1))) is None                            # no lead word
+    assert VC.parse(w(("tracker", 1), ("record", 1), ("stop", 1))) is None
+    assert VC.parse({"text": ""}) is None
+
+
+def test_decimator_keeps_speech_band():
+    d = VC.Decimator()
+    t = np.arange(48000) / 48000
+    x = np.sin(2 * np.pi * 1000 * t).astype(np.float32)
+    y = np.concatenate([d(x[i:i + 1000]) for i in range(0, 48000, 1000)])
+    assert len(y) == 16000
+    assert 0.65 < np.sqrt(np.mean(y[1000:] ** 2)) < 0.75              # 1 kHz passes
+    d2 = VC.Decimator()
+    hi = np.sin(2 * np.pi * 15000 * t).astype(np.float32)             # would alias; must be removed
+    assert np.sqrt(np.mean(d2(hi)[1000:] ** 2)) < 0.02
+
+
+def test_listener_maps_time_to_mic_sample():
+    class R:
+        def AcceptWaveform(self, pcm): return False
+    got = []
+    lst = VC.Listener(lambda w, h: got.append((w, h)), recognizer=R())
+    for i in range(20):
+        lst.feed(np.zeros(1024, np.float32), 5000 + 1024 * i)
+    time.sleep(0.5)
+    lst.stop()
+    # 1 s of recognizer time = 16000 samples = 48000 mic samples past the first block
+    assert abs(lst.heard_index(0.2) - (5000 + 0.2 * 48000)) <= 1024
+    lst._handle({"result": [{"word": "tracker", "conf": 1, "start": 0.1}, {"word": "stop", "conf": 1}]})
+    assert got and got[0][0] == "stop" and abs(got[0][1] - (5000 + 4800)) <= 1024
+
+
+def test_voice_cut_from_take(tmp_path):
+    rec = FakeRecorder(MicChoice(0, "Blue Snowball", "MME", True))
+    rec.open()
+    rec.hold_seconds = 3.0
+    time.sleep(0.1)
+    wav = tmp_path / "t.wav"
+    rec.start(wav, {})
+    h0 = rec.heard
+    time.sleep(1.5)
+    rec.stop(cut_at=h0 + 48000 // 2)          # the command began half a second into the take
+    rec.close()
+    n = sf.info(str(wav)).frames
+    assert abs(n - 24000) <= 2048, n
+    meta = json.loads(wav.with_suffix(".json").read_text())
+    assert meta["voice_cuts"] and meta["voice_cuts"][0]["cut_seconds"] > 0.5
+
+
+def test_voice_pause_cut_and_button_keeps_all(tmp_path):
+    rec = FakeRecorder(MicChoice(0, "Blue Snowball", "MME", True))
+    rec.open()
+    rec.hold_seconds = 3.0
+    time.sleep(0.1)
+    wav = tmp_path / "p.wav"
+    rec.start(wav, {})
+    h0 = rec.heard
+    time.sleep(1.0)
+    rec.pause(cut_at=h0 + 48000 // 4)
+    assert abs(rec.seconds - 0.25) < 0.05
+    rec.resume()
+    time.sleep(0.6)
+    rec.stop()                                  # button: nothing more is cut
+    rec.close()
+    n = sf.info(str(wav)).frames
+    assert 0.25 * 48000 + 0.5 * 48000 < n < 0.25 * 48000 + 0.75 * 48000, n
+
+
+def test_voice_commands_drive_buttons(tmp_path):
+    os.environ["APPDATA"] = str(tmp_path / "appdata")
+    from PySide6.QtWidgets import QApplication
+    app = QApplication.instance() or QApplication([])
+    from clarinet_tone.ui import MainWindow
+    s = C.Settings(base_dir=str(tmp_path / "Clarinet tone"))
+    C.save_reeds(s.reeds_file, [C.Reed(started="2026-11-06", dots=1)])
+    w = MainWindow(s, mic_finder=lambda: MicChoice(0, "Blue Snowball", "MME", True), recorder_cls=FakeRecorder,
+                   listener_cls=FakeListener)
+    w.set_voice(True)
+    for _ in range(40):
+        app.processEvents(); time.sleep(0.02)
+        if w.voice: break
+    assert w.voice is not None and w.rec.hold_seconds == 3.0 and w.s.voice_on
+    w.on_voice("stop", 0)                       # nothing recording: ignored
+    assert "not available" in w.voice_label.text()
+    w.on_voice("record", 0)
+    assert w.rec.recording
+    time.sleep(0.3)
+    w.on_voice("pause", w.rec.heard)
+    assert w.rec.paused
+    w.on_voice("resume", 0)
+    assert not w.rec.paused
+    time.sleep(0.3)
+    w.on_voice("stop", w.rec.heard)
+    assert not w.rec.recording and w.last_saved
+    saved = w.last_saved[0]
+    assert json.loads(saved.with_suffix(".json").read_text())["voice_commands"] is True
+    w.on_voice("yes", 0)                        # no discard asked: nothing happens
+    assert saved.exists()
+    w.on_voice("discard", 0)
+    assert "yes" in w.voice_label.text()
+    w.on_voice("yes", 0)
+    assert not saved.exists()
+    w.on_voice("live", 0)
+    assert getattr(w, "live", None) is not None
+    w.live.close()
+    w.set_voice(False)
+    assert w.voice is None and w.rec.on_audio is None and w.rec.hold_seconds == 0
+    w.close()

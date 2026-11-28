@@ -20,11 +20,17 @@ from . import updater as U
 from . import analysis as AN
 from . import report as RP
 from . import metronome as MT
+from . import voice as VC
+
+VOICE_HOLD = 3.0        # seconds of sound kept unwritten, so a spoken command can be cut from the take
+DISCARD_WAIT = 8        # seconds to say "yes" after "Tracker, discard"
 
 
 class _Relay(QObject):
     done = Signal(str, str)      # wav path, error text ("" if fine)
     progress = Signal(str)
+    heard = Signal(str, int)     # voice command, mic sample number where it began
+    voice_ready = Signal(object, str)    # Listener or None, error text
 
 
 def stale_recordings(folder: Path, skip: Path | None = None) -> list[Path]:
@@ -541,11 +547,14 @@ class EquipmentDialog(QDialog):
 class MainWindow(QMainWindow):
     def __init__(self, settings: C.Settings, mic_finder=choose_mic, recorder_cls=Recorder,
                  device_refresher=refresh_devices, headset_finder=MT.find_headset,
-                 metronome_cls=MT.Metronome, report_opener=open_in_browser):
+                 metronome_cls=MT.Metronome, report_opener=open_in_browser, listener_cls=VC.Listener):
         super().__init__()
         self.mic_finder, self.recorder_cls, self.refresh_dev = mic_finder, recorder_cls, device_refresher
         self.headset_finder, self.metronome_cls = headset_finder, metronome_cls
         self.report_opener = report_opener
+        self.listener_cls = listener_cls
+        self.voice = None
+        self.discard_until = 0.0
         self.metro = None
         self.mic_ok = False
         self.mic_box = None
@@ -685,6 +694,25 @@ class MainWindow(QMainWindow):
         self.metro_label = QLabel()
         self.metro_label.setWordWrap(True)
         v.addWidget(self.metro_label)
+        # voice commands
+        hv = QHBoxLayout()
+        hv.addWidget(QLabel("Voice:"))
+        self.voice_group = QButtonGroup(self)
+        self.voice_group.setExclusive(True)
+        for i, txt in ((0, "Off"), (1, "On")):
+            b = QPushButton(txt)
+            b.setCheckable(True)
+            b.setMinimumWidth(80)
+            b.setStyleSheet("QPushButton:checked{background:#1565c0;color:white;font-weight:bold}")
+            self.voice_group.addButton(b, i)
+            hv.addWidget(b)
+        self.voice_group.button(0).setChecked(True)
+        self.voice_group.idClicked.connect(lambda i: self.set_voice(bool(i)))
+        self.voice_label = QLabel("Voice commands off.")
+        self.voice_label.setStyleSheet("margin-left:14px;color:#444")
+        self.voice_label.setWordWrap(True)
+        hv.addWidget(self.voice_label, 1)
+        v.addLayout(hv)
         self.equip_label = QLabel()
         self.equip_label.setStyleSheet("color:#6a1b9a")
         v.addWidget(self.equip_label)
@@ -714,8 +742,8 @@ class MainWindow(QMainWindow):
         self.RESUME_STYLE = ("QPushButton{background:#2e7d32;color:white;font-weight:bold;border-radius:6px}" + off)
         self.btn_pause.setStyleSheet(self.PAUSE_STYLE)
         self.btn_rec.clicked.connect(self.start)
-        self.btn_pause.clicked.connect(self.toggle_pause)
-        self.btn_stop.clicked.connect(self.stop)
+        self.btn_pause.clicked.connect(lambda: self.toggle_pause())
+        self.btn_stop.clicked.connect(lambda: self.stop())
         self.btn_discard.clicked.connect(self.discard)
         self.last_saved = None      # (path, exercise index) of the newest saved file
         v.addLayout(hc)
@@ -786,6 +814,8 @@ class MainWindow(QMainWindow):
         self.last_report = None
         self._relay = _Relay()
         self._relay.done.connect(self._report_done)
+        self._relay.heard.connect(self.on_voice)
+        self._relay.voice_ready.connect(self._voice_ready)
 
         self.setCentralWidget(root)
         self.fill_reeds()
@@ -798,6 +828,8 @@ class MainWindow(QMainWindow):
         self.timer.timeout.connect(self.tick)
         self.timer.start(50)
         self.refresh_labels()
+        if self.s.voice_on:
+            QTimer.singleShot(500, lambda: self.set_voice(True))
 
     # ------------------------------------------------------------ microphone
     def show_mic(self, text: str, good: bool):
@@ -954,6 +986,141 @@ class MainWindow(QMainWindow):
 
     def target_dir(self) -> Path:
         return self.s.tests_dir if self.is_test() else self.s.recordings_dir
+
+    # ------------------------------------------------------------ voice commands
+    def set_voice(self, on: bool, ask: bool = True):
+        if not on:
+            if self.voice:
+                self.voice.stop()
+            self.voice = None
+            if self.rec:
+                self.rec.on_audio = None
+                self.rec.hold_seconds = 0.0
+            self.s.voice_on = False
+            self.s.save()
+            self.voice_group.button(0).setChecked(True)
+            self.show_voice("Voice commands off.")
+            return
+        self.voice_group.button(1).setChecked(True)
+        if self.voice:
+            return
+        if self.listener_cls is VC.Listener and not VC.model_ready():
+            if not (ask and self.get_voice_model()):
+                self.set_voice(False)
+                return
+        self.show_voice("Starting voice commands…")
+
+        def work():
+            try:
+                lst = self.listener_cls(lambda w, h: self._relay.heard.emit(w, h))
+                self._relay.voice_ready.emit(lst, "")
+            except Exception as e:
+                self._relay.voice_ready.emit(None, str(e))
+        threading.Thread(target=work, daemon=True).start()
+
+    def _voice_ready(self, lst, err: str):
+        if lst is None:
+            self.set_voice(False)
+            self.show_voice(f"Voice commands could not start: {err}", "#c62828")
+            return
+        if self.voice_group.checkedId() != 1:      # turned off while starting
+            lst.stop()
+            return
+        self.voice = lst
+        self.s.voice_on = True
+        self.s.save()
+        self.attach_voice()
+        self.show_voice(self.VOICE_HELP, "#2e7d32")
+
+    VOICE_HELP = ("Say \u201cTracker,\u201d then: record, pause, resume, stop, discard, or live.")
+
+    def show_voice(self, text: str, color: str = "#444"):
+        self.voice_label.setText(text)
+        self.voice_label.setStyleSheet(f"margin-left:14px;color:{color}")
+
+    def attach_voice(self):
+        if self.rec and self.voice and self.rec.on_audio != self.voice.feed:
+            self.rec.on_audio = self.voice.feed
+            self.rec.hold_seconds = VOICE_HOLD
+
+    def get_voice_model(self) -> bool:
+        """Download the speech model once (about 40 MB).  True when it is ready."""
+        if QMessageBox.question(
+                self, "Voice commands",
+                "Voice commands need a speech model, downloaded once (about 40 MB).  "
+                "After that, they work with no internet connection.\n\nDownload it now?") != QMessageBox.Yes:
+            return False
+        dlg = QProgressDialog("Downloading the speech model…", None, 0, 100, self)
+        dlg.setWindowTitle("Voice commands")
+        dlg.setWindowModality(Qt.WindowModal)
+        dlg.setMinimumDuration(0)
+        dlg.show()
+        state = {"pct": 0, "done": False, "err": ""}
+
+        def work():
+            try:
+                VC.download_model(lambda d, t: state.update(pct=int(100 * d / t) if t else 0))
+            except Exception as e:
+                state["err"] = str(e)
+            state["done"] = True
+        threading.Thread(target=work, daemon=True).start()
+        while not state["done"]:
+            dlg.setValue(min(state["pct"], 99))
+            QApplication.processEvents()
+            time.sleep(0.05)
+        dlg.close()
+        if state["err"]:
+            QMessageBox.warning(self, "Voice commands", f"The download did not work:\n{state['err']}")
+            return False
+        return True
+
+    def on_voice(self, word: str, heard_at: int):
+        recording = bool(self.rec and self.rec.recording)
+        paused = recording and self.rec.paused
+        said = "yes" if word == VC.YES else f"Tracker, {word}"
+        done = True
+        if word == VC.YES:
+            if time.time() < self.discard_until:
+                self.discard_until = 0.0
+                self.discard(confirm=False)
+            else:
+                done = False
+        elif word == "record":
+            if self.btn_rec.isEnabled():
+                self.start()
+            else:
+                done = False
+        elif word == "pause":
+            if recording and not paused:
+                self.toggle_pause(cut_at=heard_at)
+            else:
+                done = False
+        elif word == "resume":
+            if paused and self.btn_pause.isEnabled():
+                self.toggle_pause()
+            else:
+                done = False
+        elif word == "stop":
+            if recording:
+                self.stop(cut_at=heard_at)
+            else:
+                done = False
+        elif word == "discard":
+            if self.btn_discard.isEnabled():
+                if recording and not paused:
+                    self.toggle_pause(cut_at=heard_at)
+                self.discard_until = time.time() + DISCARD_WAIT
+                name = self.rec.path.name if recording else self.last_saved[0].name
+                self.show_voice(f"Say \u201cyes\u201d within {DISCARD_WAIT} seconds to delete {name}.",
+                                "#b71c1c")
+                return
+            done = False
+        elif word == "live":
+            self.show_live()
+        if done:
+            self.show_voice(f"Heard \u201c{said}.\u201d  " + self.VOICE_HELP, "#2e7d32")
+        elif word != VC.YES:
+            self.show_voice(f"Heard \u201c{said},\u201d but that button is not available now.", "#b8860b")
 
     def show_live(self):
         if getattr(self, "live", None) is None:
@@ -1120,26 +1287,27 @@ class MainWindow(QMainWindow):
         elif click:
             self.show_metronome(f"{self.headset_label()} not found: recording without the click.  "
                                 "Turn it on, or pick the other headset, before the next take.")
+        self.rec.meta["voice_commands"] = self.voice is not None
         self.file_label.setText(f"Recording to: {path.name}")
         self.last_saved = None
         self.status.setText("")
         self.update_buttons()
 
-    def toggle_pause(self):
+    def toggle_pause(self, cut_at: int | None = None):
         if not self.rec:
             return
-        self.rec.resume() if self.rec.paused else self.rec.pause()
+        self.rec.resume() if self.rec.paused else self.rec.pause(cut_at)
         if self.metro:
             self.metro.pause(self.rec.paused)
         self.update_buttons()
 
-    def stop(self):
+    def stop(self, cut_at: int | None = None):
         if not (self.rec and self.rec.recording):
             return
         ex_index = self.ex_group.checkedId()
         if self.metro:
             self.metro.stop()
-        path = self.rec.stop()
+        path = self.rec.stop(cut_at)
         self.last_saved = (path, ex_index)
         secs = self.rec.seconds
         _, peak, clipped = self.rec.meter.read()
@@ -1359,6 +1527,12 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------ meter
     def tick(self):
         self.watch_mic()
+        self.attach_voice()
+        if self.discard_until and time.time() > self.discard_until:
+            self.discard_until = 0.0
+            still = self.rec and self.rec.recording and self.rec.paused
+            self.show_voice("Not discarded." + ("  Still paused: say \u201cTracker, resume.\u201d" if still
+                                               else "  " + self.VOICE_HELP), "#444")
         if not (self.rec and self.mic_ok):
             if self.rec and self.rec.recording:
                 s = self.rec.seconds
@@ -1395,6 +1569,8 @@ class MainWindow(QMainWindow):
             self.stop()
         if self.metro:
             self.metro.stop()
+        if self.voice:
+            self.voice.stop()
         if self.rec:
             self.rec.close()
         e.accept()
