@@ -25,7 +25,7 @@ for wav in sorted(folder.glob("*.wav")):
     k = np.arange(48000 * 2) / 48000
     tone = sum(0.3 / h * np.sin(2 * np.pi * 233.08 * h * k) for h in (1, 3, 5, 7)).astype(np.float32)
     quiet = np.zeros(48000, np.float32)
-    audio = np.concatenate([tone, quiet // 2, speech, quiet, quiet])
+    audio = np.concatenate([tone, quiet[:24000], speech, quiet, quiet])
     got = []
     lst = VC.Listener(lambda w, h: got.append((w, h)))
     speech_at = len(tone) + len(quiet) // 2
