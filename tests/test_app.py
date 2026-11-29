@@ -665,7 +665,12 @@ def test_voice_commands_drive_buttons(tmp_path):
     assert not saved.exists()
     w.on_voice("live", 0)
     assert getattr(w, "live", None) is not None
-    w.live.close()
+    w.on_voice("close", 0)
+    for _ in range(20):
+        app.processEvents(); time.sleep(0.02)
+    assert getattr(w, "live", None) is None
+    w.on_voice("close", 0)
+    assert "not available" in w.voice_label.text()
     w.set_voice(False)
     assert w.voice is None and w.rec.on_audio is None and w.rec.hold_seconds == 0
     w.close()

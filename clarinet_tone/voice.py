@@ -17,7 +17,7 @@ from pathlib import Path
 import numpy as np
 
 WAKE = "tracker"
-COMMANDS = ("record", "pause", "resume", "stop", "discard", "live")
+COMMANDS = ("record", "pause", "resume", "stop", "discard", "live", "close")
 YES = "yes"
 MIN_CONF = 0.5          # every word of a command must be heard at least this surely
 RATE = 16000            # the recognizer's rate; the mic runs at 48000

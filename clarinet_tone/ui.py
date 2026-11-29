@@ -1033,7 +1033,7 @@ class MainWindow(QMainWindow):
         self.attach_voice()
         self.show_voice(self.VOICE_HELP, "#2e7d32")
 
-    VOICE_HELP = ("Say \u201cTracker,\u201d then: record, pause, resume, stop, discard, or live.")
+    VOICE_HELP = ("Say \u201cTracker,\u201d then: record, pause, resume, stop, discard, live, or close.")
 
     def show_voice(self, text: str, color: str = "#444"):
         self.voice_label.setText(text)
@@ -1119,10 +1119,17 @@ class MainWindow(QMainWindow):
             done = False
         elif word == "live":
             self.show_live()
+        elif word == "close":
+            if getattr(self, "live", None) is not None:
+                self.live.close()
+                self.raise_()
+                self.activateWindow()
+            else:
+                done = False
         if done:
             self.show_voice(f"Heard \u201c{said}.\u201d  " + self.VOICE_HELP, "#2e7d32")
         elif word != VC.YES:
-            self.show_voice(f"Heard \u201c{said},\u201d but that button is not available now.", "#b8860b")
+            self.show_voice(f"Heard \u201c{said},\u201d but that is not available now.", "#b8860b")
 
     def show_live(self):
         if getattr(self, "live", None) is None:

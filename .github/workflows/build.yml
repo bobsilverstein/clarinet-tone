@@ -40,7 +40,7 @@ jobs:
           $s.GetInstalledVoices() | ForEach-Object { Write-Host $_.VoiceInfo.Name }
           New-Item -ItemType Directory -Force -Path spoken | Out-Null
           $phrases = @{ "tracker_record"="Tracker, record"; "tracker_pause"="Tracker, pause"; "tracker_resume"="Tracker, resume";
-                        "tracker_stop"="Tracker, stop"; "tracker_discard"="Tracker, discard"; "tracker_live"="Tracker, live";
+                        "tracker_stop"="Tracker, stop"; "tracker_discard"="Tracker, discard"; "tracker_live"="Tracker, live"; "tracker_close"="Tracker, close";
                         "yes"="Yes"; "noise_please_stop"="Please stop the music now"; "noise_record"="I will record it later" }
           foreach ($k in $phrases.Keys) { $s.SetOutputToWaveFile("spoken\$k.wav"); $s.Speak($phrases[$k]) }
           $s.SetOutputToNull()
